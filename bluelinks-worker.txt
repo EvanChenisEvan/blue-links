@@ -1,0 +1,535 @@
+// Bluelinks: the whole search engine in one Cloudflare Worker. Paste all of this into the Worker's code editor.
+
+// ../../home/claude/bluelinks/lib/sources.js
+var env = (name) => (process.env[name] || "").trim();
+var UA = "Bluelinks/1.0 (personal search engine)";
+async function getJSON(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: { Accept: "application/json", "User-Agent": UA, ...options.headers },
+    signal: AbortSignal.timeout(6e3)
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+var ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", hellip: "…", ndash: "–", mdash: "—" };
+function plain(value) {
+  return String(value ?? "").replace(/<[^>]*>/g, "").replace(/&(#x[\da-f]+|#\d+|\w+);/gi, (whole, code) => {
+    if (code[0] !== "#") return ENTITIES[code.toLowerCase()] ?? whole;
+    const n = /^#x/i.test(code) ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+    return n > 0 && n <= 1114111 ? String.fromCodePoint(n) : "";
+  }).replace(/\s+/g, " ").trim();
+}
+var query = (params) => new URLSearchParams(params).toString();
+var serper = {
+  name: "Google",
+  key: "SERPER_API_KEY",
+  async call(type, q, page) {
+    return getJSON(`https://google.serper.dev/${type}`, {
+      method: "POST",
+      headers: { "X-API-KEY": env("SERPER_API_KEY"), "Content-Type": "application/json" },
+      body: JSON.stringify({ q, page })
+    });
+  },
+  // Only the ordinary links are read. Answer boxes and overviews are ignored.
+  async web(q, page) {
+    const data = await this.call("search", q, page);
+    return (data.organic || []).map((r) => ({ title: r.title, url: r.link, snippet: r.snippet, date: r.date }));
+  },
+  async news(q, page) {
+    const data = await this.call("news", q, page);
+    return (data.news || []).map((r) => ({ title: r.title, url: r.link, snippet: r.snippet, date: r.date }));
+  },
+  async images(q, page) {
+    const data = await this.call("images", q, page);
+    return (data.images || []).map((r) => ({ title: r.title, url: r.link, image: r.thumbnailUrl || r.imageUrl }));
+  }
+};
+var brave = {
+  name: "Brave",
+  key: "BRAVE_API_KEY",
+  async call(type, params) {
+    return getJSON(`https://api.search.brave.com/res/v1/${type}/search?${query(params)}`, {
+      headers: { "X-Subscription-Token": env("BRAVE_API_KEY") }
+    });
+  },
+  async web(q, page) {
+    if (page > 10) return [];
+    const data = await this.call("web", { q, count: 10, offset: page - 1 });
+    return (data.web?.results || []).map((r) => ({ title: r.title, url: r.url, snippet: r.description, date: r.age }));
+  },
+  async news(q, page) {
+    if (page > 10) return [];
+    const data = await this.call("news", { q, count: 10, offset: page - 1 });
+    return (data.results || []).map((r) => ({ title: r.title, url: r.url, snippet: r.description, date: r.age }));
+  },
+  async images(q, page) {
+    if (page > 1) return [];
+    const data = await this.call("images", { q, count: 40 });
+    return (data.results || []).map((r) => ({ title: r.title, url: r.url, image: r.thumbnail?.src }));
+  }
+};
+var marginalia = {
+  name: "Marginalia",
+  async web(q, page) {
+    const data = await getJSON(`https://api2.marginalia-search.com/search?${query({ query: q, count: 10, page })}`, {
+      headers: { "API-Key": env("MARGINALIA_API_KEY") || "public" }
+    });
+    return (data.results || []).map((r) => ({ title: r.title, url: r.url, snippet: r.description }));
+  }
+};
+var mwmbl = {
+  name: "Mwmbl",
+  async web(q, page) {
+    if (page > 1) return [];
+    const data = await getJSON(`https://api.mwmbl.org/api/v1/search/?${query({ s: q })}`);
+    const join = (parts) => Array.isArray(parts) ? parts.map((p) => p.value).join("") : parts;
+    return (Array.isArray(data) ? data : data.results || []).slice(0, 10).map((r) => ({ title: join(r.title), url: r.url, snippet: join(r.extract) }));
+  }
+};
+var wikipedia = {
+  name: "Wikipedia",
+  weight: 1.2,
+  async web(q, page) {
+    const params = { action: "query", list: "search", srsearch: q, srlimit: 5, sroffset: (page - 1) * 5, format: "json" };
+    const data = await getJSON(`https://en.wikipedia.org/w/api.php?${query(params)}`);
+    return (data.query?.search || []).map((r) => ({
+      title: `${r.title} - Wikipedia`,
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(r.title.replace(/ /g, "_"))}`,
+      snippet: r.snippet
+    }));
+  }
+};
+var stackOverflow = {
+  name: "Stack Overflow",
+  weight: 0.6,
+  async web(q, page) {
+    const params = { order: "desc", sort: "relevance", q, site: "stackoverflow", pagesize: 5, page };
+    const data = await getJSON(`https://api.stackexchange.com/2.3/search/advanced?${query(params)}`);
+    return (data.items || []).map((r) => ({
+      title: r.title,
+      url: r.link,
+      snippet: `${r.answer_count} answers, score ${r.score}. Tagged ${(r.tags || []).join(", ")}.`
+    }));
+  }
+};
+var hackerNews = {
+  name: "Hacker News",
+  weight: 0.6,
+  async stories(endpoint, q, page) {
+    const params = { query: q, tags: "story", hitsPerPage: 10, page: page - 1 };
+    const data = await getJSON(`https://hn.algolia.com/api/v1/${endpoint}?${query(params)}`);
+    return (data.hits || []).map((r) => ({
+      title: r.title,
+      url: r.url || `https://news.ycombinator.com/item?id=${r.objectID}`,
+      snippet: `${r.points ?? 0} points and ${r.num_comments ?? 0} comments on Hacker News.`,
+      date: r.created_at?.slice(0, 10)
+    }));
+  },
+  web(q, page) {
+    return this.stories("search", q, page);
+  },
+  news(q, page) {
+    return this.stories("search_by_date", q, page);
+  }
+};
+var gdelt = {
+  name: "GDELT News",
+  async news(q, page) {
+    if (page > 1) return [];
+    const params = { query: q, mode: "artlist", format: "json", maxrecords: 30, sort: "hybridrel" };
+    const data = await getJSON(`https://api.gdeltproject.org/api/v2/doc/doc?${query(params)}`);
+    return (data.articles || []).map((r) => ({
+      title: r.title,
+      url: r.url,
+      date: r.seendate?.replace(/^(\d{4})(\d\d)(\d\d).*/, "$1-$2-$3")
+    }));
+  }
+};
+var commons = {
+  name: "Wikimedia Commons",
+  async images(q, page) {
+    const params = {
+      action: "query",
+      format: "json",
+      generator: "search",
+      gsrnamespace: 6,
+      gsrsearch: `${q} filetype:bitmap`,
+      gsrlimit: 20,
+      gsroffset: (page - 1) * 20,
+      prop: "imageinfo",
+      iiprop: "url",
+      iiurlwidth: 400
+    };
+    const data = await getJSON(`https://commons.wikimedia.org/w/api.php?${query(params)}`);
+    return Object.values(data.query?.pages || {}).sort((a, b) => a.index - b.index).map((p) => ({
+      title: p.title.replace(/^File:/, "").replace(/\.\w+$/, ""),
+      url: p.imageinfo?.[0]?.descriptionurl,
+      image: p.imageinfo?.[0]?.thumburl
+    }));
+  }
+};
+var openverse = {
+  name: "Openverse",
+  async images(q, page) {
+    const data = await getJSON(`https://api.openverse.org/v1/images/?${query({ q, page, page_size: 20 })}`);
+    return (data.results || []).map((r) => ({ title: r.title, url: r.foreign_landing_url, image: r.thumbnail }));
+  }
+};
+var FULL_WEB = [serper, brave];
+var FREE = [marginalia, mwmbl, wikipedia, stackOverflow, hackerNews, gdelt, commons, openverse];
+var isHttp = (url) => {
+  try {
+    return /^https?:$/.test(new URL(url).protocol);
+  } catch {
+    return false;
+  }
+};
+function sameAs(url) {
+  const u = new URL(url);
+  for (const name of [...u.searchParams.keys()]) {
+    if (/^(utm_|fbclid|gclid)/.test(name)) u.searchParams.delete(name);
+  }
+  return u.hostname.replace(/^www\./, "") + u.pathname.replace(/\/+$/, "") + u.search;
+}
+function merge(lists, q, type) {
+  const words = q.toLowerCase().split(/\s+/).filter((w) => w.length > 1);
+  const found = /* @__PURE__ */ new Map();
+  for (const { source, results } of lists) {
+    results.forEach((r, position) => {
+      if (!isHttp(r.url) || type === "images" && !isHttp(r.image)) return;
+      const key = sameAs(r.url) + (type === "images" ? r.image : "");
+      const points = (source.weight || 1) / (10 + position);
+      const existing = found.get(key);
+      if (existing) {
+        if (!existing.sources.includes(source.name)) {
+          existing.sources.push(source.name);
+          existing.score += points;
+        }
+        existing.snippet ||= plain(r.snippet);
+        return;
+      }
+      const title = plain(r.title) || new URL(r.url).hostname;
+      const hits = words.filter((w) => title.toLowerCase().includes(w)).length;
+      found.set(key, {
+        title,
+        url: r.url,
+        snippet: plain(r.snippet),
+        date: plain(r.date),
+        ...type === "images" && { image: r.image },
+        sources: [source.name],
+        score: points + (words.length ? 0.04 * hits / words.length : 0)
+      });
+    });
+  }
+  return [...found.values()].sort((a, b) => b.score - a.score).map(({ score, ...r }) => r);
+}
+async function ask(sources, q, type, page) {
+  const settled = await Promise.allSettled(sources.map(async (s) => s[type](q, page)));
+  const lists = [];
+  const failed = [];
+  settled.forEach((outcome, i) => {
+    if (outcome.status === "fulfilled") lists.push({ source: sources[i], results: outcome.value });
+    else {
+      failed.push(sources[i].name);
+      console.error(`${sources[i].name} failed: ${outcome.reason?.message}`);
+    }
+  });
+  return { results: merge(lists, q, type), searched: lists.map((l) => l.source.name), failed };
+}
+async function search(q, type, page) {
+  const keyed = FULL_WEB.filter((s) => env(s.key));
+  const free = FREE.filter((s) => s[type]);
+  if (!keyed.length) return { fullWeb: false, ...await ask(free, q, type, page) };
+  const main = await ask(keyed, q, type, page);
+  if (main.searched.length) return { fullWeb: true, ...main };
+  const backup = await ask(free, q, type, page);
+  return { fullWeb: false, ...backup, failed: [...main.failed, ...backup.failed] };
+}
+async function suggest(q) {
+  const params = { action: "opensearch", search: q, limit: 8, format: "json" };
+  const data = await getJSON(`https://en.wikipedia.org/w/api.php?${query(params)}`);
+  return data[1] || [];
+}
+
+// ../../home/claude/bluelinks/api/search.js
+var TYPES = ["web", "images", "news"];
+var LIMIT = 40;
+var visits = /* @__PURE__ */ new Map();
+function tooMany(ip) {
+  const now = Date.now();
+  if (visits.size > 5e3) visits.clear();
+  const v = visits.get(ip);
+  if (!v || now - v.start > 6e4) {
+    visits.set(ip, { start: now, count: 1 });
+    return false;
+  }
+  return ++v.count > LIMIT;
+}
+async function GET(request) {
+  const params = new URL(request.url, "http://localhost").searchParams;
+  const q = (params.get("q") || "").trim().slice(0, 300);
+  const type = TYPES.includes(params.get("type")) ? params.get("type") : "web";
+  const page = Math.min(Math.max(parseInt(params.get("page"), 10) || 1, 1), 20);
+  if (!q) return Response.json({ error: "Type something to search for." }, { status: 400 });
+  const ip = (request.headers.get("x-forwarded-for") || "unknown").split(",")[0];
+  if (tooMany(ip)) {
+    return Response.json({ error: "Too many searches at once. Wait a minute and try again." }, { status: 429 });
+  }
+  const found = await search(q, type, page);
+  if (!found.searched.length) {
+    return Response.json({ error: "None of the search sources answered. Try again in a moment." }, { status: 502 });
+  }
+  const cache = found.results.length && !found.failed.length ? "s-maxage=600, stale-while-revalidate=600" : "no-store";
+  return Response.json({ q, type, page, ...found }, { headers: { "Cache-Control": cache } });
+}
+
+// ../../home/claude/bluelinks/api/suggest.js
+async function GET2(request) {
+  const q = (new URL(request.url, "http://localhost").searchParams.get("q") || "").trim().slice(0, 100);
+  try {
+    const list = q ? await suggest(q) : [];
+    return Response.json(list, { headers: { "Cache-Control": "s-maxage=86400" } });
+  } catch {
+    return Response.json([], { headers: { "Cache-Control": "no-store" } });
+  }
+}
+
+// ../../home/claude/bluelinks/public/index.html
+var public_default = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="A search engine with links and no AI.">
+<title>Bluelinks</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text x='16' y='22' font-family='Verdana,sans-serif' font-size='24' font-weight='700' text-anchor='middle' fill='%231a2fd6'>b</text><rect x='6' y='26' width='20' height='3' fill='%231a2fd6'/></svg>">
+<style>
+:root {
+  --page: #fff; --ink: #1c1f2b; --soft: #5b6070; --line: #d5d8e2;
+  --link: #1a2fd6; --seen: #74299c; --site: #1c6b3c; --wash: #f2f4fb;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #14161d; --ink: #e6e8ef; --soft: #a0a6b8; --line: #343948;
+    --link: #98aaff; --seen: #cf9cf0; --site: #82c99b; --wash: #1e212c;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; background: var(--page); color: var(--ink); font: 16px/1.5 Verdana, Geneva, "DejaVu Sans", sans-serif; }
+a { color: var(--link); }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
+
+.logo { font-weight: 700; letter-spacing: -.05em; line-height: 1.2; text-decoration: underline; text-decoration-thickness: .08em; text-underline-offset: .14em; }
+form { display: flex; width: 100%; max-width: 640px; }
+input { flex: 1; min-width: 0; height: 48px; padding: 0 14px; font: inherit; color: inherit; background: var(--page); border: 2px solid var(--link); border-right: 0; border-radius: 4px 0 0 4px; appearance: none; }
+input:focus-visible { outline-offset: 0; }
+button { height: 48px; padding: 0 20px; font: inherit; font-weight: 700; color: var(--page); background: var(--link); border: 0; border-radius: 0 4px 4px 0; cursor: pointer; }
+button:hover { background: var(--ink); }
+
+/* Home */
+.home header { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px; padding: 24px 20px 16vh; }
+.home .logo { font-size: clamp(3rem, 13vw, 5.5rem); }
+.tagline { margin: 0; color: var(--soft); text-align: center; }
+.results-view .tagline { display: none; }
+
+/* Results */
+.results-view header { display: flex; align-items: center; gap: 12px 28px; padding: 18px 24px 14px; }
+.results-view .logo { font-size: 1.5rem; }
+nav { display: flex; gap: 24px; padding: 0 24px 0 var(--left); border-bottom: 1px solid var(--line); }
+nav a { padding: 8px 0; color: var(--soft); text-decoration: none; border-bottom: 3px solid transparent; }
+nav a:hover { color: var(--ink); }
+nav a[aria-current] { color: var(--ink); font-weight: 700; border-color: var(--link); }
+.results-view { --left: 168px; }
+main { flex: 1; width: 100%; padding: 18px 24px 48px var(--left); }
+.status { margin: 0 0 22px; max-width: 640px; font-size: .8rem; color: var(--soft); }
+ol { list-style: none; margin: 0; padding: 0; }
+.list li { max-width: 640px; margin-bottom: 28px; overflow-wrap: anywhere; }
+.list h2 { margin: 0; font-size: 1.15rem; font-weight: 400; line-height: 1.35; }
+.list h2 a { text-underline-offset: .16em; text-decoration-thickness: 1px; }
+.list h2 a:hover { text-decoration-thickness: 2px; }
+.list h2 a:visited { color: var(--seen); }
+.site { font-size: .82rem; color: var(--site); margin: 3px 0; }
+.snippet { margin: 0; font-size: .875rem; line-height: 1.6; }
+.meta { color: var(--soft); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 20px 14px; }
+.grid a { display: block; text-decoration: none; }
+.grid img { display: block; width: 100%; aspect-ratio: 4/3; object-fit: cover; background: var(--wash); border-radius: 4px; }
+.grid span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .8rem; margin-top: 6px; }
+.grid .site { margin-top: 0; }
+.pages { display: flex; gap: 28px; margin-top: 36px; }
+.message { max-width: 560px; }
+.message h2 { font-size: 1.15rem; margin: 0 0 6px; }
+.message p { margin: 0; color: var(--soft); }
+@media (max-width: 720px) {
+  .results-view { --left: 16px; }
+  .results-view header { flex-direction: column; align-items: flex-start; padding: 14px 16px 10px; }
+  nav { padding-right: 16px; }
+  main { padding-right: 16px; }
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+</head>
+<body class="home">
+<header>
+  <a class="logo" href="/">bluelinks</a>
+  <form action="/" role="search">
+    <input id="q" name="q" type="search" list="ideas" aria-label="Search the web" autocomplete="off" autocapitalize="off" maxlength="300" required>
+    <datalist id="ideas"></datalist>
+    <button>Search</button>
+  </form>
+  <p class="tagline">Websites, not AI answers.</p>
+</header>
+<nav aria-label="Result type" hidden></nav>
+<main hidden>
+  <p class="status" role="status"></p>
+  <div id="out"></div>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const TABS = { web: "Web", images: "Images", news: "News" };
+const input = $("#q");
+
+// Builds elements with textContent, so text from other websites can never run as code here.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter(Boolean));
+  return node;
+}
+const link = (q, type, page = 1) => {
+  const p = new URLSearchParams({ q });
+  if (type !== "web") p.set("type", type);
+  if (page > 1) p.set("page", page);
+  return "/?" + p;
+};
+const host = (url) => new URL(url).hostname.replace(/^www\\./, "");
+function address(url) {
+  const u = new URL(url);
+  let path = u.pathname;
+  try { path = decodeURIComponent(path); } catch {}
+  const parts = path.split("/").filter(Boolean).join(" › ");
+  const full = host(url) + (parts ? " › " + parts : "");
+  return full.length > 70 ? full.slice(0, 69) + "…" : full;
+}
+
+const showText = (r) =>
+  el("li", {},
+    el("h2", {}, el("a", { href: r.url, textContent: r.title, rel: "noreferrer" })),
+    el("div", { className: "site", textContent: address(r.url) }),
+    (r.snippet || r.date) && el("p", { className: "snippet" },
+      r.date && el("span", { className: "meta", textContent: r.date + (r.snippet ? " · " : "") }),
+      r.snippet));
+
+const showImage = (r) => {
+  const item = el("li", {},
+    el("a", { href: r.url, rel: "noreferrer", title: r.title },
+      el("img", { src: r.image, alt: r.title, loading: "lazy", referrerPolicy: "no-referrer", onerror: () => item.remove() }),
+      el("span", { textContent: r.title }),
+      el("span", { className: "site", textContent: host(r.url) })));
+  return item;
+};
+
+const message = (title, body) =>
+  el("div", { className: "message" }, el("h2", { textContent: title }), el("p", { textContent: body }));
+
+async function run() {
+  const params = new URLSearchParams(location.search);
+  const q = (params.get("q") || "").trim();
+  if (!q) return input.focus();
+  const type = TABS[params.get("type")] ? params.get("type") : "web";
+  const page = Math.max(parseInt(params.get("page"), 10) || 1, 1);
+
+  document.title = q + " - Bluelinks";
+  document.body.className = "results-view";
+  input.value = q;
+  $("nav").hidden = $("main").hidden = false;
+  for (const [key, label] of Object.entries(TABS)) {
+    const a = el("a", { href: link(q, key), textContent: label });
+    if (key === type) a.setAttribute("aria-current", "page");
+    $("nav").append(a);
+  }
+  if (type !== "web") $("form").append(el("input", { type: "hidden", name: "type", value: type }));
+
+  const status = $(".status"), out = $("#out");
+  status.textContent = "Searching…";
+  let data;
+  try {
+    const res = await fetch("/api/search?" + new URLSearchParams({ q, type, page }));
+    data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+  } catch (err) {
+    status.textContent = "";
+    const known = data?.error;
+    out.append(message("The search didn't go through", known || "Check your connection, then reload the page."));
+    return;
+  }
+
+  status.textContent = \`\${page > 1 ? \`Page \${page}. \` : ""}Links from \${data.searched.join(", ")}.\` +
+    (data.failed.length ? \` No answer from \${data.failed.join(", ")}.\` : "");
+  if (data.results.length) {
+    out.append(el("ol", { className: type === "images" ? "grid" : "list" },
+      ...data.results.map(type === "images" ? showImage : showText)));
+  } else {
+    out.append(page > 1
+      ? message("No more results", "You've reached the end for this search.")
+      : message(\`Nothing found for “\${q}”\`, "Check the spelling, or try fewer or more common words."));
+  }
+  const pages = el("div", { className: "pages" },
+    page > 1 && el("a", { href: link(q, type, page - 1), textContent: "‹ Previous" }),
+    data.results.length && page < 20 && el("a", { href: link(q, type, page + 1), textContent: "Next ›" }));
+  if (pages.children.length) out.append(pages);
+}
+
+// Suggestions while typing (Wikipedia article titles).
+let timer, latest = 0;
+input.addEventListener("input", () => {
+  clearTimeout(timer);
+  const q = input.value.trim(), mine = ++latest;
+  if (q.length < 2) return $("#ideas").replaceChildren();
+  timer = setTimeout(async () => {
+    try {
+      const list = await (await fetch("/api/suggest?" + new URLSearchParams({ q }))).json();
+      if (mine === latest) $("#ideas").replaceChildren(...list.map((value) => el("option", { value })));
+    } catch {}
+  }, 200);
+});
+// Press / to jump to the search box.
+addEventListener("keydown", (e) => {
+  if (e.key === "/" && document.activeElement !== input) { e.preventDefault(); input.focus(); input.select(); }
+});
+run();
+<\/script>
+</body>
+</html>
+`;
+
+// entry.js
+var ROUTES = { "/api/search": GET, "/api/suggest": GET2 };
+var entry_default = {
+  async fetch(request, env2, ctx) {
+    globalThis.process ??= { env: {} };
+    for (const name of ["SERPER_API_KEY", "BRAVE_API_KEY", "MARGINALIA_API_KEY"]) {
+      if (typeof env2[name] === "string") process.env[name] = env2[name];
+    }
+    const path = new URL(request.url).pathname;
+    if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
+    if (path === "/") return new Response(public_default, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+    const handler = ROUTES[path];
+    if (!handler) return new Response("Not found", { status: 404 });
+    const cacheKey = new Request(request.url);
+    const saved = await caches.default.match(cacheKey);
+    if (saved) return saved;
+    const visitor = request.headers.get("cf-connecting-ip") || "unknown";
+    const response = await handler(new Request(request.url, { headers: { "x-forwarded-for": visitor } }));
+    if (response.ok && response.headers.get("Cache-Control")?.includes("s-maxage")) {
+      ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
+    }
+    return response;
+  }
+};
+export {
+  entry_default as default
+};
